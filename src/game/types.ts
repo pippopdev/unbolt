@@ -198,6 +198,12 @@ export interface PlankState {
   layer: 0 | 1 | 2 | 3;
   shape: PlankShapeSpec;
   body: Matter.Body;
+  /** Initial pose at spawn (for exact sprite alignment and delta-angle rotation) */
+  initialAngle: number;
+  initialPosX: number;
+  initialPosY: number;
+  /** Exact unrotated vertices relative to body centroid for polygon sprite baking */
+  localVertices?: Array<{ x: number; y: number }>;
   /** Local unrotated dimensions or polygon points for crisp rendering */
   holes: HoleAnchor[];
   activeScrewIds: string[];
@@ -216,6 +222,8 @@ export interface ScrewState {
   y: number;
   constraint: Matter.Constraint;
   removed: boolean;
+  /** Cached occlusion result updated only when higher-layer planks move or detach */
+  occluded: boolean;
   shakeTimer: number;
   blockedPulseTimer: number;
 }

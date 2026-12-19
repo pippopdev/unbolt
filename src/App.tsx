@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { UnboltGameEngine } from './game/engine';
 import { SANDBOX_LEVEL } from './game/levels';
-import { renderGame } from './game/renderer';
+import { GameRenderer, type PerfStats } from './game/renderer';
 import {
   LOGICAL_HEIGHT,
   LOGICAL_WIDTH,
@@ -12,6 +12,7 @@ export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<UnboltGameEngine | null>(null);
   const debugRef = useRef<boolean>(false);
+  const wakeLoopRef = useRef<(() => void) | null>(null);
 
   const [debugOverlay, setDebugOverlay] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -38,6 +39,8 @@ export function App() {
 
   useEffect(() => {
     debugRef.current = debugOverlay;
+    engineRef.current?.markDirty();
+    wakeLoopRef.current?.();
   }, [debugOverlay]);
 
   useEffect(() => {
@@ -51,15 +54,106 @@ export function App() {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    // Cache opaque 2D context once so mobile compositors skip canvas alpha blending
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+
+    const renderer = new GameRenderer();
+    let currentDpr = Math.min(window.devicePixelRatio || 1, 2);
+    let rafId = 0;
+    let lastTime = performance.now();
+    let isDisposed = false;
+
+    const perfStats: PerfStats = {
+      fps: 60,
+      stepMs: 0,
+      renderMs: 0,
+      idle: false,
+    };
+
+    const drawFrame = (now: number) => {
+      rafId = 0;
+      if (isDisposed || document.hidden) return;
+
+      const dtSec = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+
+      const isIdleBefore = engine.isIdle();
+      const wasDirty = engine.consumeDirtyRender();
+
+      if (isIdleBefore && !wasDirty) {
+        // Truly idle: stop scheduling RAF until next input, resize, or state change
+        perfStats.idle = true;
+        return;
+      }
+
+      const t0 = performance.now();
+      if (!isIdleBefore) {
+        engine.step(dtSec);
+      }
+      const t1 = performance.now();
+
+      const nowIdle = engine.isIdle();
+      perfStats.idle = nowIdle;
+
+      const scaleX = canvas.width / LOGICAL_WIDTH;
+      const scaleY = canvas.height / LOGICAL_HEIGHT;
+      ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+      renderer.render(ctx, engine, {
+        debugOverlay: debugRef.current,
+        dpr: currentDpr,
+        perfStats,
+      });
+      const t2 = performance.now();
+
+      const instStep = t1 - t0;
+      const instRender = t2 - t1;
+      perfStats.stepMs = perfStats.stepMs === 0 ? instStep : perfStats.stepMs * 0.85 + instStep * 0.15;
+      perfStats.renderMs =
+        perfStats.renderMs === 0 ? instRender : perfStats.renderMs * 0.85 + instRender * 0.15;
+      if (dtSec > 0.001) {
+        const instFps = Math.min(120, Math.round(1 / dtSec));
+        perfStats.fps = Math.round(perfStats.fps * 0.85 + instFps * 0.15);
+      }
+
+      if (!nowIdle) {
+        rafId = requestAnimationFrame(drawFrame);
+      }
+    };
+
+    const wakeLoop = () => {
+      if (isDisposed || document.hidden) return;
+      if (rafId === 0) {
+        lastTime = performance.now();
+        rafId = requestAnimationFrame(drawFrame);
+      }
+    };
+    wakeLoopRef.current = wakeLoop;
+
     const resizeCanvas = () => {
       const rect = canvas.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 3);
-      const targetW = Math.round(rect.width * dpr);
-      const targetH = Math.round(rect.height * dpr);
+      // Cap DPR at 2x to cut mobile GPU fill-rate by ~55% on 3x screens
+      currentDpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.round(rect.width * currentDpr);
+      const targetH = Math.round(rect.height * currentDpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
+      }
+      engine.markDirty();
+      wakeLoop();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        engine.markDirty();
+        wakeLoop();
       }
     };
 
@@ -67,6 +161,7 @@ export function App() {
     const observer = new ResizeObserver(resizeCanvas);
     observer.observe(canvas);
     window.addEventListener('resize', resizeCanvas);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     // Prevent pull-to-refresh / pinch-zoom gestures on mobile browsers
     const preventTouchDefault = (e: TouchEvent) => {
@@ -76,32 +171,15 @@ export function App() {
     };
     canvas.addEventListener('touchmove', preventTouchDefault, { passive: false });
 
-    let rafId = 0;
-    let lastTime = performance.now();
-
-    const loop = (now: number) => {
-      const dtSec = (now - lastTime) / 1000;
-      lastTime = now;
-
-      engine.step(dtSec);
-
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        const scaleX = canvas.width / LOGICAL_WIDTH;
-        const scaleY = canvas.height / LOGICAL_HEIGHT;
-        ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
-        renderGame(ctx, engine, { debugOverlay: debugRef.current });
-      }
-
-      rafId = requestAnimationFrame(loop);
-    };
-
-    rafId = requestAnimationFrame(loop);
+    wakeLoop();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      isDisposed = true;
+      wakeLoopRef.current = null;
+      if (rafId !== 0) cancelAnimationFrame(rafId);
       observer.disconnect();
       window.removeEventListener('resize', resizeCanvas);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       canvas.removeEventListener('touchmove', preventTouchDefault);
     };
   }, []);
@@ -120,6 +198,7 @@ export function App() {
       const logicalY = ((e.clientY - rect.top) / rect.height) * LOGICAL_HEIGHT;
 
       engine.handleTap(logicalX, logicalY);
+      wakeLoopRef.current?.();
     },
     []
   );
@@ -128,6 +207,7 @@ export function App() {
     const engine = engineRef.current;
     if (!engine) return;
     engine.loadLevel(SANDBOX_LEVEL);
+    wakeLoopRef.current?.();
   }, []);
 
   const handleToggleMute = useCallback(() => {
@@ -161,7 +241,7 @@ export function App() {
             type="button"
             className={`icon-btn${debugOverlay ? ' active' : ''}`}
             onClick={handleToggleDebug}
-            title="Toggle physics layers & hitbox overlay"
+            title="Toggle physics layers, hitboxes & performance profiler"
           >
             LAYERS
           </button>
